@@ -1,8 +1,10 @@
-const db = require("../config/db");
+﻿const db = require("../config/db");
 const path = require("path");
 const fs = require("fs");
 const PizZip = require("pizzip");
 const Docxtemplater = require("docxtemplater");
+const { registrarLog } = require("../utils/logger");
+const { mapDbError } = require("../utils/dbErrors");
 
 // GERAR TERMO DE RESPONSABILIDADE
 exports.gerarTermoResponsabilidade = async (req, res) => {
@@ -65,29 +67,68 @@ exports.criarTablet = async (req, res) => {
     if (!idTomb || !imei || !idEmp) {
         return res.status(400).json({ error: "Campos obrigatórios: idTomb, imei, idEmp." });
     }
+    let conn;
     try {
+        conn = await db.getConnection();
+        await conn.beginTransaction();
         let userToInsert = null;
+        let nomeUserVinculado = null;
         if (idUser) {
-            // Get user name
-            const [userRows] = await db.query("SELECT nomeUser FROM usuarios WHERE idUser = ?", [idUser]);
+            const [userRows] = await conn.query("SELECT nomeUser FROM usuarios WHERE idUser = ? FOR UPDATE", [idUser]);
             const nomeUser = userRows[0]?.nomeUser;
             if (!nomeUser) {
+                await conn.rollback();
                 return res.status(400).json({ error: "Usuário não encontrado." });
             }
-            // Only allow multiple tablets for 'Não Cadastrado'
-            if (nomeUser !== "Não Cadastrado") {
-                const [verifResult] = await db.query("SELECT * FROM tablets WHERE idUser = ?", [idUser]);
-                if (verifResult.length > 0) {
-                    return res.status(400).json({ error: "Este usuário já possui um tablet vinculado." });
-                }
+            const [verifResult] = await conn.query("SELECT idTab, idTomb FROM tablets WHERE idUser = ? FOR UPDATE", [idUser]);
+            if (verifResult.length > 0) {
+                await conn.rollback();
+                return res.status(400).json({
+                    error: `${nomeUser} já possui o tablet #${verifResult[0].idTomb} vinculado. Use "Remanejar" no tablet atual para transferi-lo para este usuário.`,
+                });
             }
             userToInsert = idUser;
+            nomeUserVinculado = nomeUser;
         }
         const sql = "INSERT INTO tablets (idTomb, imei, idUser, idEmp) VALUES (?, ?, ?, ?)";
-        const [result] = await db.query(sql, [idTomb, imei, userToInsert, idEmp]);
+        const [result] = await conn.query(sql, [idTomb, imei, userToInsert, idEmp]);
+
+        if (userToInsert !== null) {
+            await conn.query(
+                `INSERT INTO tablet_usuario_historico
+                 (idTab, idTombSnapshot, idUserAnterior, nomeUserAnterior, idUserNovo, nomeUserNovo,
+                  idLoginResponsavel, acao, motivo, rowVersionAnterior, rowVersionNova)
+                 VALUES (?, ?, NULL, NULL, ?, ?, ?, 'VINCULACAO_INICIAL', ?, 0, 1)`,
+                [result.insertId, idTomb, userToInsert, nomeUserVinculado, req.usuario?.idLogin || null, "Vínculo realizado no cadastro do tablet"]
+            );
+        }
+
+        await conn.commit();
+
+        await registrarLog({
+            acao: "CRIACAO",
+            entidade: "tablet",
+            entidadeId: result.insertId,
+            req,
+            detalhes: { idTomb, imei, idEmp, idUser: userToInsert, nomeUser: nomeUserVinculado },
+        });
+
         res.status(201).json({ message: "Tablet criado com sucesso.", idTab: result.insertId });
     } catch (err) {
-        res.status(500).json({ error: "Erro ao criar tablet." });
+        if (conn) {
+            try { await conn.rollback(); } catch (_) { /* noop */ }
+        }
+        const msg = mapDbError(err, {
+            duplicateFields: {
+                imei: "Este IMEI já está cadastrado em outro tablet.",
+                idTomb: "Este Tombamento já está cadastrado em outro tablet.",
+                idUser: "Este usuário já possui outro tablet vinculado. Use \"Remanejar\" para transferir.",
+            },
+            fallback: "Erro ao criar tablet.",
+        });
+        res.status(err?.code === "ER_DUP_ENTRY" ? 409 : 500).json({ error: msg });
+    } finally {
+        conn?.release();
     }
 };
 
@@ -139,29 +180,6 @@ exports.buscarTablet = async (req, res) => {
     }
 };
 
-// BUSCAR TABLET POR ID
-exports.buscarTablet = async (req, res) => {
-    const { tombamento, imei } = req.query;
-    if (!tombamento && !imei) {
-        return res.status(400).json({ error: "Informe tombamento ou IMEI." });
-    }
-    const sql = `
-    SELECT t.*, u.nomeUser AS usuario, un.nomeUnidade AS unidade, r.numReg AS regional, e.nomeEmp AS empresa
-    FROM tablets t
-    JOIN usuarios u ON t.idUser = u.idUser
-    JOIN unidades un ON u.idUnidade = un.idUnidade
-    JOIN regionais r ON un.idReg = r.idReg
-    JOIN empresas e ON t.idEmp = e.idEmp
-    WHERE t.idTomb = ? OR t.imei = ?
-    `;
-    try {
-        const [result] = await db.query(sql, [tombamento, imei]);
-        res.json(result);
-    } catch (err) {
-        res.status(500).json({ error: "Erro na busca." });
-    }
-};
-
 
 // BUSCAR TABLET POR ID
 exports.buscarTabletPorId = async (req, res) => {
@@ -188,47 +206,230 @@ exports.buscarTabletPorId = async (req, res) => {
 // EDITAR TABLET
 exports.editarTablet = async (req, res) => {
     const { id } = req.params;
-    const { idTomb, imei, idUser, idEmp } = req.body;
+    const { idTomb, imei, idEmp, rowVersion } = req.body;
+    if (!idTomb || !imei || !idEmp || !Number.isInteger(Number(rowVersion))) {
+        return res.status(400).json({ error: "Campos obrigatórios: idTomb, imei, idEmp e rowVersion." });
+    }
+    if (Object.prototype.hasOwnProperty.call(req.body, "idUser")) {
+        return res.status(400).json({ error: "O vínculo do usuário não pode ser alterado nesta edição. Use Remanejar." });
+    }
     try {
-        let userToUpdate = null;
-        if (idUser === null || idUser === undefined) {
-            userToUpdate = null;
-        } else {
-            // Get user name
-            const [userRows] = await db.query("SELECT nomeUser FROM usuarios WHERE idUser = ?", [idUser]);
-            const nomeUser = userRows[0]?.nomeUser;
-            if (!nomeUser) {
-                return res.status(400).json({ error: "Usuário não encontrado." });
-            }
-            // Only allow multiple tablets for 'Não Cadastrado'
-            if (nomeUser !== "Não Cadastrado") {
-                const [verifResult] = await db.query("SELECT * FROM tablets WHERE idUser = ? AND idTab != ?", [idUser, id]);
-                if (verifResult.length > 0) {
-                    return res.status(400).json({ error: "Este usuário já possui outro tablet vinculado." });
-                }
-            }
-            userToUpdate = idUser;
-        }
+        const [beforeRows] = await db.query("SELECT * FROM tablets WHERE idTab = ?", [id]);
+        if (beforeRows.length === 0) return res.status(404).json({ error: "Tablet não encontrado." });
+        const before = beforeRows[0];
         const sql = `
         UPDATE tablets
-        SET idTomb = ?, imei = ?, idUser = ?, idEmp = ?
-        WHERE idTab = ?
+        SET idTomb = ?, imei = ?, idEmp = ?, rowVersion = rowVersion + 1
+        WHERE idTab = ? AND rowVersion = ?
         `;
-        await db.query(sql, [idTomb, imei, userToUpdate, idEmp, id]);
-        res.json({ message: "Tablet atualizado com sucesso." });
+        const [result] = await db.query(sql, [idTomb, imei, idEmp, id, Number(rowVersion)]);
+        if (result.affectedRows === 0) {
+            return res.status(409).json({
+                error: "Este tablet foi alterado por outro operador. Recarregue a página antes de salvar novamente.",
+            });
+        }
+
+        await registrarLog({
+            acao: "EDICAO",
+            entidade: "tablet",
+            entidadeId: Number(id),
+            req,
+            detalhes: {
+                antes: { idTomb: before.idTomb, imei: before.imei, idUser: before.idUser, idEmp: before.idEmp },
+                depois: { idTomb, imei, idUser: before.idUser, idEmp, rowVersion: Number(rowVersion) + 1 },
+            },
+        });
+
+        res.json({ message: "Tablet atualizado com sucesso.", rowVersion: Number(rowVersion) + 1 });
     } catch (err) {
-        res.status(500).json({ error: "Erro ao atualizar tablet." });
+        const msg = mapDbError(err, {
+            duplicateFields: {
+                imei: "Este IMEI já está cadastrado em outro tablet.",
+                idTomb: "Este Tombamento já está cadastrado em outro tablet.",
+            },
+            fallback: "Erro ao atualizar tablet.",
+        });
+        res.status(err?.code === "ER_DUP_ENTRY" ? 409 : 500).json({ error: msg });
     }
 }
+
+// REMANEJAR TABLET (transferir para outro usuário, ou desvincular, de forma atômica e auditada)
+exports.remanejarTablet = async (req, res) => {
+    const { id } = req.params;
+    const { idUserDestino, motivo, rowVersion } = req.body;
+    if (!String(motivo || "").trim() || String(motivo).trim().length < 5) {
+        return res.status(400).json({ error: "Informe um motivo com pelo menos 5 caracteres para alterar o vínculo." });
+    }
+    if (!Number.isInteger(Number(rowVersion))) {
+        return res.status(400).json({ error: "rowVersion é obrigatório para remanejar o tablet." });
+    }
+    const destino = (idUserDestino === undefined || idUserDestino === null || idUserDestino === "")
+        ? null
+        : idUserDestino;
+
+    let conn;
+    try {
+        conn = await db.getConnection();
+        await conn.beginTransaction();
+
+        const [tabletRows] = await conn.query(
+            `SELECT t.*, u.nomeUser AS nomeUserAtual
+             FROM tablets t
+             LEFT JOIN usuarios u ON t.idUser = u.idUser
+             WHERE t.idTab = ? FOR UPDATE`,
+            [id]
+        );
+        if (tabletRows.length === 0) {
+            await conn.rollback();
+            return res.status(404).json({ error: "Tablet não encontrado." });
+        }
+        const tablet = tabletRows[0];
+        if (Number(tablet.rowVersion) !== Number(rowVersion)) {
+            await conn.rollback();
+            return res.status(409).json({
+                error: "O vínculo foi alterado por outro operador. Recarregue os dados antes de continuar.",
+            });
+        }
+
+        const mesmoDono = (tablet.idUser === null && destino === null) || String(tablet.idUser) === String(destino);
+        if (mesmoDono) {
+            await conn.rollback();
+            return res.status(400).json({ error: "O tablet já está com este usuário." });
+        }
+
+        let nomeUserDestino = null;
+        if (destino !== null) {
+            const [destRows] = await conn.query(
+                `SELECT u.nomeUser, u.cpf, u.telUser, u.idUnidade, un.nomeUnidade, r.numReg
+                 FROM usuarios u
+                 LEFT JOIN unidades un ON un.idUnidade = u.idUnidade
+                 LEFT JOIN regionais r ON r.idReg = un.idReg
+                 WHERE u.idUser = ?`,
+                [destino]
+            );
+            if (destRows.length === 0) {
+                await conn.rollback();
+                return res.status(400).json({ error: "Usuário de destino não encontrado." });
+            }
+            const usuarioDestino = destRows[0];
+            nomeUserDestino = usuarioDestino.nomeUser;
+            const camposFaltantes = [];
+            if (!String(usuarioDestino.cpf || "").trim()) camposFaltantes.push("cpf");
+            if (!String(usuarioDestino.telUser || "").trim()) camposFaltantes.push("telefone");
+            if (!usuarioDestino.idUnidade) camposFaltantes.push("unidade");
+            if (usuarioDestino.idUnidade && (!usuarioDestino.nomeUnidade || usuarioDestino.numReg == null)) {
+                camposFaltantes.push("regional");
+            }
+            if (camposFaltantes.length > 0) {
+                await conn.rollback();
+                return res.status(422).json({
+                    error: "Complete os dados do usuário de destino antes do remanejamento.",
+                    code: "DESTINATION_USER_INCOMPLETE",
+                    camposFaltantes,
+                    usuario: {
+                        idUser: Number(destino),
+                        nomeUser: usuarioDestino.nomeUser,
+                        cpf: usuarioDestino.cpf || "",
+                        telUser: usuarioDestino.telUser || "",
+                        idUnidade: usuarioDestino.idUnidade || null,
+                    },
+                });
+            }
+
+            const [ownRows] = await conn.query(
+                "SELECT idTab, idTomb FROM tablets WHERE idUser = ? AND idTab != ? FOR UPDATE",
+                [destino, id]
+            );
+            if (ownRows.length > 0) {
+                await conn.rollback();
+                return res.status(400).json({
+                    error: `${nomeUserDestino} já possui o tablet #${ownRows[0].idTomb}. Remaneje esse tablet primeiro, ou escolha outro usuário de destino.`,
+                });
+            }
+        }
+
+        const novaVersao = Number(tablet.rowVersion) + 1;
+        const [updateResult] = await conn.query(
+            "UPDATE tablets SET idUser = ?, rowVersion = rowVersion + 1 WHERE idTab = ? AND rowVersion = ?",
+            [destino, id, Number(rowVersion)]
+        );
+        if (updateResult.affectedRows === 0) {
+            await conn.rollback();
+            return res.status(409).json({ error: "Conflito de concorrência ao atualizar o vínculo." });
+        }
+
+        await conn.query(
+            `INSERT INTO tablet_usuario_historico
+             (idTab, idTombSnapshot, idUserAnterior, nomeUserAnterior, idUserNovo, nomeUserNovo,
+              idLoginResponsavel, acao, motivo, rowVersionAnterior, rowVersionNova)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            [
+                id,
+                tablet.idTomb,
+                tablet.idUser,
+                tablet.nomeUserAtual,
+                destino,
+                nomeUserDestino,
+                req.usuario?.idLogin || null,
+                destino === null ? "DESVINCULACAO" : "REMANEJAMENTO",
+                String(motivo).trim(),
+                Number(rowVersion),
+                novaVersao,
+            ]
+        );
+        await conn.commit();
+
+        await registrarLog({
+            acao: destino === null ? "DESVINCULACAO" : "REMANEJAMENTO",
+            entidade: "tablet",
+            entidadeId: Number(id),
+            req,
+            detalhes: {
+                idTomb: tablet.idTomb,
+                donoAnteriorId: tablet.idUser,
+                donoAnteriorNome: tablet.nomeUserAtual,
+                donoNovoId: destino,
+                donoNovoNome: nomeUserDestino,
+                motivo: String(motivo).trim(),
+                rowVersionAnterior: Number(rowVersion),
+                rowVersionNova: novaVersao,
+            },
+        });
+
+        res.json({
+            message: destino === null ? "Tablet desvinculado com sucesso." : "Tablet remanejado com sucesso.",
+            rowVersion: novaVersao,
+        });
+    } catch (err) {
+        if (conn) {
+            try { await conn.rollback(); } catch (_) { /* noop */ }
+        }
+        res.status(500).json({ error: mapDbError(err, { fallback: "Erro ao remanejar tablet." }) });
+    } finally {
+        conn?.release();
+    }
+};
 
 
 
 exports.deletarTablet = async (req, res) => {
     const { id } = req.params;
     try {
+        const [rows] = await db.query("SELECT * FROM tablets WHERE idTab = ?", [id]);
+        if (rows.length === 0) return res.status(404).json({ error: "Tablet não encontrado." });
+
         await db.query("DELETE FROM tablets WHERE idTab = ?", [id]);
+
+        await registrarLog({
+            acao: "EXCLUSAO",
+            entidade: "tablet",
+            entidadeId: Number(id),
+            req,
+            detalhes: rows[0],
+        });
+
         res.json({ message: "Tablet deletado com sucesso." });
     } catch (err) {
-        res.status(500).json({ error: "Erro ao deletar tablet." });
+        res.status(500).json({ error: mapDbError(err, { fallback: "Erro ao deletar tablet." }) });
     }
 };
